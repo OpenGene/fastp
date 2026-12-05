@@ -146,9 +146,9 @@ void HtmlReporter::printSummary(ofstream& ofs, FilterResult* result, Stats* preS
         const long filteredReads = postStats1->getReads();
         outputRow(ofs, "read pairs merged:", mergedPairs);
         outputRow(ofs, "merged (% of original read pairs):",
-            to_string(originalPairs > 0 ? 100.0 * mergedPairs / originalPairs : 0.0) + "%");
+            getPercents(mergedPairs, originalPairs) + "%");
         outputRow(ofs, "merged (% of reads after filtering):",
-            to_string(filteredReads > 0 ? 100.0 * mergedPairs / filteredReads : 0.0) + "%");
+            getPercents(mergedPairs, filteredReads) + "%");
     }
     if(mOptions->adapterCuttingEnabled()) {
         map<string, string> knownAdapters = getKnownAdapter();
