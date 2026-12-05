@@ -140,6 +140,16 @@ void HtmlReporter::printSummary(ofstream& ofs, FilterResult* result, Stats* preS
     if(mOptions->isPaired()) {
         outputRow(ofs, "Insert size peak:", mInsertSizePeak);
     }
+    if(mOptions->merge.enabled && result) {
+        const long mergedPairs = result->mMergedPairs;
+        const long originalPairs = preStats1->getReads();
+        const long filteredReads = postStats1->getReads();
+        outputRow(ofs, "read pairs merged:", mergedPairs);
+        outputRow(ofs, "merged (% of original read pairs):",
+            to_string(originalPairs > 0 ? 100.0 * mergedPairs / originalPairs : 0.0) + "%");
+        outputRow(ofs, "merged (% of reads after filtering):",
+            to_string(filteredReads > 0 ? 100.0 * mergedPairs / filteredReads : 0.0) + "%");
+    }
     if(mOptions->adapterCuttingEnabled()) {
         map<string, string> knownAdapters = getKnownAdapter();
         if(!mOptions->adapter.detectedAdapter1.empty()) {
