@@ -150,7 +150,11 @@ sudo cmake --install build
 ```
 
 ### Step 3: install Highway
-[Google Highway](https://github.com/google/highway) (>= 1.1.0) provides portable SIMD acceleration. Install via `brew install highway` (macOS) or `conda install -c conda-forge libhwy`. Note: `apt install libhwy-dev` on Ubuntu 24.04 provides 1.0.7 which is too old — compile from source instead:
+[Google Highway](https://github.com/google/highway) (>= 1.1.0) provides portable SIMD acceleration. Install via `brew install highway` (macOS) or `conda install -c conda-forge libhwy`.
+
+On Fedora, install [`highway-devel`](https://packages.fedoraproject.org/pkgs/highway/highway-devel/) with `sudo dnf install highway-devel`. The development package supplies the `hwy/foreach_target.h` header and the `libhwy` pkg-config entry used when building fastp.
+
+Note: `apt install libhwy-dev` on Ubuntu 24.04 provides 1.0.7 which is too old — compile from source instead:
 ```shell
 git clone --depth=1 --branch 1.3.0 https://github.com/google/highway.git
 cd highway
