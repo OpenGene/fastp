@@ -556,3 +556,6 @@ options:
 
 # sponsorship
 This project is maintained and sponsored by [HaploX Biotechnology](https://haplox.com), a company with leading gene sequencing and bioinformatics technologies, providing high-quality sequencing and data analysis services for clinical applications and scientific research.
+## Related MCP resources
+
+- [Ensembl Genomics Variants MCP](https://mcpstamp.com/free-servers/ensembl-genomics-variants-mcp/) delivers zero-key Ensembl gene annotations, sequence coordinates, and variant records to MCP bioinformatics assistants.
