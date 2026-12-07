@@ -111,6 +111,19 @@ void JsonReporter::report(FilterResult* result, Stats* preStats1, Stats* postSta
         result -> reportJson(ofs, "\t");
     }
 
+    if(mOptions->merge.enabled && result) {
+        const long mergedPairs = result->mMergedPairs;
+        const long originalPairs = preStats1->getReads();
+        const long filteredReads = postStats1->getReads();
+        ofs << "\t\"merging\": {" << endl;
+        ofs << "\t\t\"merged_pairs\": " << mergedPairs << "," << endl;
+        ofs << "\t\t\"fraction_of_original_pairs\": "
+            << (originalPairs > 0 ? static_cast<double>(mergedPairs) / originalPairs : 0.0) << "," << endl;
+        ofs << "\t\t\"fraction_of_filtered_reads\": "
+            << (filteredReads > 0 ? static_cast<double>(mergedPairs) / filteredReads : 0.0) << endl;
+        ofs << "\t}," << endl;
+    }
+
     if(mOptions->duplicate.enabled) {
         ofs << "\t" << "\"duplication\": {" << endl;
         ofs << "\t\t\"rate\": " << mDupRate << endl;
