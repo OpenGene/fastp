@@ -360,6 +360,16 @@ void PairEndProcessor::recycleToPool2(int tid, Read* r) {
         delete r;
 }
 
+static string readPairName(const string& name) {
+    size_t length = name.find_first_of(" \t\r\n");
+    if(length == string::npos)
+        length = name.size();
+    if(length >= 2 && name[length - 2] == '/' &&
+        (name[length - 1] == '1' || name[length - 1] == '2'))
+        length -= 2;
+    return name.substr(0, length);
+}
+
 bool PairEndProcessor::processPairEnd(ReadPack* leftPack, ReadPack* rightPack, ThreadConfig* config){
     if(leftPack->count != rightPack->count) {
         cerr << endl;
@@ -384,6 +394,9 @@ bool PairEndProcessor::processPairEnd(ReadPack* leftPack, ReadPack* rightPack, T
     for(int p=0;p<leftPack->count && p<rightPack->count;p++){
         Read* or1 = leftPack->data[p];
         Read* or2 = rightPack->data[p];
+
+        if(mOptions->checkReadPairNames && readPairName(*or1->mName) != readPairName(*or2->mName))
+            error_exit("paired FASTQ read names do not match: " + *or1->mName + " and " + *or2->mName);
 
         int lowQualNum1 = 0;
         int nBaseNum1 = 0;

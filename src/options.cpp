@@ -25,6 +25,7 @@ Options::Options(){
     overlapDiffLimit = 5;
     overlapDiffPercentLimit = 20;
     verbose = false;
+    checkReadPairNames = false;
     seqLen1 = 151;
     seqLen2 = 151;
     fixMGI = false;

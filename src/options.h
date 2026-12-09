@@ -379,6 +379,7 @@ public:
     int overlapDiffPercentLimit;
     // output debug information
     bool verbose;
+    bool checkReadPairNames;
     // merge options
     MergeOptions merge;
     // the buffer size for writer
