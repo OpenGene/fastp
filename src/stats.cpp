@@ -1,4 +1,5 @@
 #include "stats.h"
+#include <algorithm>
 #include <memory.h>
 #include <sstream>
 #include "util.h"
@@ -516,7 +517,7 @@ void Stats::reportHtml(ofstream& ofs, string filteringType, string readName) {
     }
 }
 
-bool Stats::overRepPassed(string& seq, long count) {
+bool Stats::overRepPassed(const string& seq, long count) {
     int s = mOptions->overRepAnalysis.sampling;
     switch(seq.length()) {
         case 10:
@@ -533,39 +534,43 @@ bool Stats::overRepPassed(string& seq, long count) {
 }
 
 void Stats::reportHtmlORA(ofstream& ofs, string filteringType, string readName) {
-    // over represented seqs
-    double dBases = mBases;
-    map<string, long>::iterator iter;
-    int displayed = 0;
+    vector<pair<string, long>> entries;
+    for (const auto& entry : mOverRepSeq) {
+        if (overRepPassed(entry.first, entry.second)) {
+            entries.push_back(entry);
+        }
+    }
+    stable_sort(entries.begin(), entries.end(),
+        [](const pair<string, long>& left, const pair<string, long>& right) {
+            return left.second > right.second;
+        });
 
-    // KMER
     string subsection = filteringType + ": " + readName + ": overrepresented sequences";
     string divName = replace(subsection, " ", "_");
     divName = replace(divName, ":", "_");
-    string title = "";
 
     ofs << "<div class='subsection_title'><a title='click to hide/show' onclick=showOrHide('" << divName << "')>" + subsection + "</a></div>\n";
     ofs << "<div  id='" << divName << "'>\n";
     ofs << "<div class='sub_section_tips'>Sampling rate: 1 / " << mOptions->overRepAnalysis.sampling << "</div>\n";
     ofs << "<table class='summary_table'>\n";
-    ofs << "<tr style='font-weight:bold;'><td>overrepresented sequence</td><td>count (% of bases)</td><td>distribution: cycle 1 ~ cycle " << mEvaluatedSeqLen << "</td></tr>"<<endl;
-    int found = 0;
-    for(iter=mOverRepSeq.begin(); iter!=mOverRepSeq.end(); iter++) {
-        string seq = iter->first;
-        long count = iter->second;
-        if(!overRepPassed(seq, count))
-            continue;
-        found++;
-        double percent = (100.0 * count * seq.length() * mOptions->overRepAnalysis.sampling)/dBases;
-        ofs << "<tr>";
+    ofs << "<thead><tr>"
+        << "<th scope='col' aria-sort='none'><button type='button' onclick='sortOverRepRows(this, 0)'>overrepresented sequence</button></th>"
+        << "<th scope='col' aria-sort='descending'><button type='button' onclick='sortOverRepRows(this, 1)'>count (% of bases)</button></th>"
+        << "<th scope='col'>distribution: cycle 1 ~ cycle " << mEvaluatedSeqLen << "</th></tr></thead>\n";
+    ofs << "<tbody>\n";
+    for (const auto& entry : entries) {
+        const string& seq = entry.first;
+        long count = entry.second;
+        double percent = (100.0 * count * seq.length() * mOptions->overRepAnalysis.sampling) / mBases;
+        ofs << "<tr data-count='" << count << "'>";
         ofs << "<td width='400' style='word-break:break-all;font-size:8px;'>" << seq << "</td>";
         ofs << "<td width='200'>" << count << " (" << to_string(percent) <<"%)</td>";
-        ofs << "<td width='250'><canvas id='" << divName << "_" << seq << "' width='240' height='20'></td>";
+        ofs << "<td width='250'><canvas id='" << divName << "_" << seq << "' width='240' height='20'></canvas></td>";
         ofs << "</tr>" << endl;
     }
-    if(found == 0)
+    if(entries.empty())
         ofs << "<tr><td style='text-align:center' colspan='3'>not found</td></tr>" << endl;
-    ofs << "</table>\n";
+    ofs << "</tbody></table>\n";
     ofs << "</div>\n";
 
     // output the JS
@@ -573,12 +578,8 @@ void Stats::reportHtmlORA(ofstream& ofs, string filteringType, string readName) 
     ofs << "var seqlen = " << mEvaluatedSeqLen << ";" << endl;
     ofs << "var orp_dist = {" << endl;
     bool first = true;
-    for(iter=mOverRepSeq.begin(); iter!=mOverRepSeq.end(); iter++) {
-        string seq = iter->first;
-        long count = iter->second;
-        if(!overRepPassed(seq, count))
-            continue;
-
+    for (const auto& entry : entries) {
+        const string& seq = entry.first;
         if(!first) {
             ofs << "," << endl;
         } else

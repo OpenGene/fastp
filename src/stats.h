@@ -56,7 +56,7 @@ private:
     string kmer3(int val);
     string kmer2(int val);
     void deleteOverRepSeqDist();
-    bool overRepPassed(string& seq, long count);
+    bool overRepPassed(const string& seq, long count);
 
 private:
     Options* mOptions;
