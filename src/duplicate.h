@@ -1,6 +1,7 @@
 #ifndef DUPLICATE_H
 #define DUPLICATE_H
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string>
@@ -36,6 +37,7 @@ private:
     atomic_ulong mTotalReads;
     atomic_ulong mDupReads;
     uint64 mOffsetMask;
+    uint64 mBitMask;
     
 };
 

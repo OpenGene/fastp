@@ -49,6 +49,7 @@ Duplicate::Duplicate(Options* opt) {
     mOffsetMask = PRIME_ARRAY_LEN * mBufNum - 1;
 
     mBufLenInBits = mBufLenInBytes << 3;
+    mBitMask = mBufLenInBits - 1;
     mDupBuf = new atomic_uchar[mBufLenInBytes * mBufNum];
     if(!mDupBuf) {
         error_exit("Out of memory, failed to allocate " + to_string(mBufLenInBytes * mBufNum) + " bytes buffer for duplication analysis, please reduce the dup_accuracy_level and try again.");
@@ -89,7 +90,7 @@ Duplicate::~Duplicate(){
 }
 
 // Branchless base-to-hash-value lookup (A=7, T=222, C=74, G=31, else=13)
-static const uint64 SEQ_HASH_VAL[256] = {
+static const uint8_t SEQ_HASH_VAL[256] = {
     13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13, // 0x00-0x0F
     13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13, // 0x10-0x1F
     13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13, // 0x20-0x2F
@@ -108,7 +109,38 @@ static const uint64 SEQ_HASH_VAL[256] = {
     13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13, // 0xF0-0xFF
 };
 
+template <int K>
+static inline void seq2intvectorFixed(const char* data, int len,
+                                      const uint64* primes, uint64* output) {
+    uint64 acc[K];
+    for (int i = 0; i < K; ++i) {
+        acc[i] = output[i];
+    }
+    const uint64* p = primes;
+    for (int pos = 0; pos < len; ++pos, p += K) {
+        uint64 val = static_cast<uint64>(
+                         SEQ_HASH_VAL[static_cast<unsigned char>(data[pos])]) +
+                     static_cast<uint64>(pos);
+        for (int i = 0; i < K; ++i) {
+            acc[i] += p[i] * val;
+        }
+    }
+    for (int i = 0; i < K; ++i) {
+        output[i] = acc[i];
+    }
+}
+
 void Duplicate::seq2intvector(const char* data, int len, uint64* output, int posOffset) {
+    if (posOffset == 0 && len <= PRIME_ARRAY_LEN) {
+        if (mBufNum == 2) {
+            seq2intvectorFixed<2>(data, len, mPrimeArrays, output);
+            return;
+        }
+        if (mBufNum == 4) {
+            seq2intvectorFixed<4>(data, len, mPrimeArrays, output);
+            return;
+        }
+    }
     for(int p=0; p<len; p++) {
         uint64 base = SEQ_HASH_VAL[static_cast<unsigned char>(data[p])];
         for(int i=0; i<mBufNum; i++) {
@@ -150,14 +182,17 @@ bool Duplicate::checkPair(Read* r1, Read* r2) {
 bool Duplicate::applyBloomFilter(uint64* positions) {
     bool isDup = true;
     for(int i=0; i<mBufNum; i++) {
-        uint64 pos = positions[i] % mBufLenInBits;
+        uint64 pos = positions[i] & mBitMask;
         uint64 bytePos = pos >> 3;
         uint32 bitOffset = pos & 0x07;
         uint8 byte = (0x01) << bitOffset;
 
-        //isDup = isDup && (mDupBuf[i * mBufLenInBytes + bytePos] & byte);
-        uint8 ret = atomic_fetch_or(mDupBuf + i * mBufLenInBytes + bytePos, byte);
-        isDup &= (ret & byte) != 0;
+        // Skip atomic RFO when the bit is already set (monotone Bloom filter).
+        atomic_uchar* slot = mDupBuf + i * mBufLenInBytes + bytePos;
+        if ((slot->load(std::memory_order_relaxed) & byte) == 0) {
+            uint8 ret = slot->fetch_or(byte, std::memory_order_relaxed);
+            isDup &= (ret & byte) != 0;
+        }
     }
     return isDup;
 }
