@@ -30,6 +30,14 @@ int countMismatches(const char* a, const char* b, int len);
 // Returns mismatch count if <= limit, or a value > limit if exceeded.
 int countMismatchesBounded(const char* a, const char* b, int len, int limit);
 
+// Find the first '\n' or '\r' in buf[0..len), or return len if none found.
+int findLineEnd(const char* buf, int len);
+
+// Scan buf[0..len) for up to maxReads complete, valid 4-line FASTQ records.
+// Stops before any anomaly (setting hitAnomaly = true) or trailing partial record.
+void sliceFastqChunk(const char* buf, int len, int maxReads,
+                     int& readsFound, int& bytesConsumed, bool& hitAnomaly);
+
 // Run all SIMD unit tests. Returns true if all pass.
 bool testSimd();
 

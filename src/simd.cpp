@@ -232,6 +232,93 @@ int CountMismatchesBoundedImpl(const char* a, const char* b, int len, int limit)
     return diff;
 }
 
+template <class D, class V>
+HWY_INLINE int FindDelimWithVecs(D d, int N, V vNL, V vCR,
+                                 const char* buf, int pos, int len) {
+    int i = pos;
+    for (; i + N <= len; i += N) {
+        const auto v = hn::LoadU(d, reinterpret_cast<const uint8_t*>(buf + i));
+        const auto mask = hn::Or(hn::Eq(v, vNL), hn::Eq(v, vCR));
+        if (!hn::AllFalse(d, mask)) {
+            return i + static_cast<int>(hn::FindKnownFirstTrue(d, mask));
+        }
+    }
+    for (; i < len; ++i) {
+        if (buf[i] == '\n' || buf[i] == '\r') return i;
+    }
+    return len;
+}
+
+int FindLineEndImpl(const char* buf, int len) {
+    if (len <= 0) return 0;
+    const hn::ScalableTag<uint8_t> d;
+    return FindDelimWithVecs(d, static_cast<int>(hn::Lanes(d)),
+                             hn::Set(d, static_cast<uint8_t>('\n')),
+                             hn::Set(d, static_cast<uint8_t>('\r')),
+                             buf, 0, len);
+}
+
+template <class D, class V>
+HWY_INLINE int AdvanceLine(D d, int N, V vNL, V vCR, const char* buf,
+                           int start, int len, int& lineEnd, bool& hitAnomaly) {
+    int pos = FindDelimWithVecs(d, N, vNL, vCR, buf, start, len);
+    if (pos == len) return -1;
+    lineEnd = pos;
+    if (buf[pos] == '\r') {
+        if (pos + 1 >= len || buf[pos + 1] != '\n') {
+            hitAnomaly = true;
+            return -1;
+        }
+        return pos + 2;
+    }
+    return pos + 1;
+}
+
+void SliceFastqChunkImpl(const char* buf, int len, int maxReads,
+                         int& readsFound, int& bytesConsumed, bool& hitAnomaly) {
+    readsFound = 0;
+    bytesConsumed = 0;
+    hitAnomaly = false;
+    if (len <= 0 || maxReads <= 0) return;
+
+    const hn::ScalableTag<uint8_t> d;
+    const int N = static_cast<int>(hn::Lanes(d));
+    const auto vNL = hn::Set(d, static_cast<uint8_t>('\n'));
+    const auto vCR = hn::Set(d, static_cast<uint8_t>('\r'));
+
+    int lineStart = 0;
+    while (readsFound < maxReads && lineStart < len) {
+        int end0 = 0, end1 = 0, end2 = 0, end3 = 0;
+        int next1 = AdvanceLine(d, N, vNL, vCR, buf, lineStart, len, end0, hitAnomaly);
+        if (next1 < 0) break;
+        if (end0 == lineStart || buf[lineStart] != '@') { hitAnomaly = true; break; }
+
+        if (next1 >= len) break;
+        int next2 = AdvanceLine(d, N, vNL, vCR, buf, next1, len, end1, hitAnomaly);
+        if (next2 < 0) break;
+        int seqLen = end1 - next1;
+
+        if (next2 >= len) break;
+        int next3;
+        if (next2 + 1 < len && buf[next2] == '+' && buf[next2 + 1] == '\n') {
+            next3 = next2 + 2;
+        } else {
+            next3 = AdvanceLine(d, N, vNL, vCR, buf, next2, len, end2, hitAnomaly);
+            if (next3 < 0) break;
+            if (end2 == next2 || buf[next2] != '+') { hitAnomaly = true; break; }
+        }
+
+        if (next3 >= len) break;
+        int next4 = AdvanceLine(d, N, vNL, vCR, buf, next3, len, end3, hitAnomaly);
+        if (next4 < 0) break;
+        if ((end3 - next3) != seqLen) { hitAnomaly = true; break; }
+
+        readsFound++;
+        bytesConsumed = next4;
+        lineStart = next4;
+    }
+}
+
 // NOLINTNEXTLINE(google-readability-namespace-comments)
 }  // namespace HWY_NAMESPACE
 }  // namespace fastp_simd
@@ -251,6 +338,8 @@ HWY_EXPORT(ReverseComplementImpl);
 HWY_EXPORT(CountAdjacentDiffsImpl);
 HWY_EXPORT(CountMismatchesImpl);
 HWY_EXPORT(CountMismatchesBoundedImpl);
+HWY_EXPORT(FindLineEndImpl);
+HWY_EXPORT(SliceFastqChunkImpl);
 
 void countQualityMetrics(const char* qualstr, const char* seqstr, int len,
                          char qualThreshold, int& lowQualNum, int& nBaseNum,
@@ -274,6 +363,17 @@ int countMismatches(const char* a, const char* b, int len) {
 
 int countMismatchesBounded(const char* a, const char* b, int len, int limit) {
     return HWY_DYNAMIC_DISPATCH(CountMismatchesBoundedImpl)(a, b, len, limit);
+}
+
+int findLineEnd(const char* buf, int len) {
+    return HWY_DYNAMIC_DISPATCH(FindLineEndImpl)(buf, len);
+}
+
+void sliceFastqChunk(const char* buf, int len, int maxReads,
+                     int& readsFound, int& bytesConsumed, bool& hitAnomaly) {
+    HWY_DYNAMIC_DISPATCH(SliceFastqChunkImpl)(buf, len, maxReads,
+                                               readsFound, bytesConsumed,
+                                               hitAnomaly);
 }
 
 // ---- Scalar reference implementations for testing ----
@@ -557,6 +657,66 @@ bool testSimd() {
         if (d <= 3) {
             fprintf(stderr, "FAIL: countMismatchesBounded long-over got %d\n", d);
             pass = false;
+        }
+    }
+
+    // --- findLineEnd ---
+    {
+        if (findLineEnd("", 0) != 0 || findLineEnd("ACGT\r\nNEXT", 10) != 4) {
+            fprintf(stderr, "FAIL: findLineEnd empty/crlf\n");
+            pass = false;
+        }
+        const int lens[] = {1, 2, 15, 16, 17, 31, 32, 33, 68};
+        char buf[80];
+        for (size_t li = 0; li < sizeof(lens) / sizeof(lens[0]); ++li) {
+            int len = lens[li];
+            memset(buf, 'A', static_cast<size_t>(len));
+            bool ok = (findLineEnd(buf, len) == len);
+            buf[0] = '\n'; ok = ok && (findLineEnd(buf, len) == 0);
+            buf[0] = '\r'; ok = ok && (findLineEnd(buf, len) == 0);
+            buf[0] = 'A';
+            buf[len - 1] = '\n'; ok = ok && (findLineEnd(buf, len) == len - 1);
+            buf[len - 1] = '\r'; ok = ok && (findLineEnd(buf, len) == len - 1);
+            if (!ok) {
+                fprintf(stderr, "FAIL: findLineEnd len=%d\n", len);
+                pass = false;
+            }
+        }
+    }
+
+    // --- sliceFastqChunk ---
+    {
+        const char* fq =
+            "@r0\n\n+\n\n"
+            "@r1\nACGTACGTACGTACGTACGTACGTACGTACGTACGT\n+comment\nIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII\n"
+            "@r2\r\nACGT\r\n+\r\nIIII\r\n";
+        const int fqLen = static_cast<int>(strlen(fq));
+        const struct {
+            const char* name; const char* in; int maxR; int expR; int expC; bool expAnom;
+        } cases[] = {
+            {"empty", "", 10, 0, 0, false},
+            {"normal", fq, 10, 3, fqLen, false},
+            {"cap", fq, 2, 2, fqLen - 20, false},
+            {"no_nl", "@r1\nACGT\n+\nIIII\n@r2\nACGT\n+\nIIII", 10, 1, 16, false},
+            {"lone_cr", "@r1\rACGT\n+\nIIII\n", 10, 0, 0, true},
+            {"blank", "\n@r1\nACGT\n+\nIIII\n", 10, 0, 0, true},
+            {"bad_plus", "@r1\nACGT\n-\nIIII\n", 10, 0, 0, true},
+            {"bad_len", "@r1\nACGT\n+\nIII\n", 10, 0, 0, true},
+            {"trunc1", "@r1\n", 10, 0, 0, false},
+            {"trunc2", "@r1\nACGT\n", 10, 0, 0, false},
+            {"trunc3", "@r1\nACGT\n+\n", 10, 0, 0, false},
+        };
+        for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+            int reads = 0, consumed = 0;
+            bool anomaly = false;
+            sliceFastqChunk(cases[ci].in, static_cast<int>(strlen(cases[ci].in)),
+                            cases[ci].maxR, reads, consumed, anomaly);
+            if (reads != cases[ci].expR || consumed != cases[ci].expC || anomaly != cases[ci].expAnom) {
+                fprintf(stderr, "FAIL: sliceFastqChunk %s (r=%d/%d c=%d/%d a=%d/%d)\n",
+                        cases[ci].name, reads, cases[ci].expR, consumed, cases[ci].expC,
+                        anomaly ? 1 : 0, cases[ci].expAnom ? 1 : 0);
+                pass = false;
+            }
         }
     }
 
