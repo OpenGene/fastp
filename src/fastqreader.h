@@ -27,6 +27,7 @@ SOFTWARE.
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <cstring>
 #include "read.h"
 #include "common.h"
 #include <iostream>
@@ -35,6 +36,32 @@ SOFTWARE.
 #include "readpool.h"
 
 class BgzfMtReader;
+
+struct RawChunk {
+	char* data;
+	size_t size;
+	size_t cap;
+	int count;
+
+	RawChunk();
+	~RawChunk();
+	inline void reset() { size = 0; count = 0; }
+	inline void append(const char* src, size_t n) {
+		if (n == 0) return;
+		if (n > cap - size) grow(n);
+		memcpy(data + size, src, n);
+		size += n;
+	}
+	inline void appendByte(char c) {
+		if (size == cap) grow(1);
+		data[size++] = c;
+	}
+
+private:
+	void grow(size_t extra);
+	RawChunk(const RawChunk&);
+	RawChunk& operator=(const RawChunk&);
+};
 
 class FastqReader{
 public:
@@ -47,6 +74,7 @@ public:
 	//this function is not thread-safe
 	//do not call read() of a same FastqReader object from different threads concurrently
 	Read* read();
+	bool readRawChunk(RawChunk* chunk, int maxReads);
 	bool eof();
 	bool hasNoLineBreakAtEnd();
 	void setReadPool(ReadPool* rp);
@@ -64,6 +92,7 @@ private:
 	void readToBuf();
 	void readToBufIgzip();
 	bool bufferFinished();
+	bool appendOneRecordFallback(RawChunk* chunk);
 
 private:
 	string mFilename;
@@ -87,6 +116,10 @@ private:
     ReadPool* mReadPool;
     BgzfMtReader* mBgzfReader;
     int mBgzfThreadBudget;
+    string mTmpName;
+    string mTmpSeq;
+    string mTmpStrand;
+    string mTmpQual;
 
 };
 

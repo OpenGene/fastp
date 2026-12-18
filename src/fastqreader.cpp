@@ -25,12 +25,38 @@ SOFTWARE.
 #include "fastqreader.h"
 #include "util.h"
 #include "bgzf.h"
+#include "simd.h"
 #include <string.h>
 #include <cassert>
 
 #define FQ_BUF_SIZE (1<<23)
 #define IGZIP_IN_BUF_SIZE (1<<22)
 #define GZIP_HEADER_BYTES_REQ (1<<16)
+
+RawChunk::RawChunk() : data(NULL), size(0), cap(0), count(0) {
+	grow(static_cast<size_t>(PACK_SIZE) * 384);
+}
+
+RawChunk::~RawChunk() {
+	free(data);
+	data = NULL;
+}
+
+void RawChunk::grow(size_t extra) {
+	if (extra == 0) return;
+	if (extra > static_cast<size_t>(-1) - size) error_exit("RawChunk buffer size overflow");
+	size_t needed = size + extra;
+	if (needed <= cap) return;
+	size_t newCap = cap > 0 ? cap : static_cast<size_t>(PACK_SIZE) * 384;
+	while (newCap < needed) {
+		if (newCap > (static_cast<size_t>(-1) >> 1)) { newCap = needed; break; }
+		newCap <<= 1;
+	}
+	char* newData = static_cast<char*>(realloc(data, newCap));
+	if (newData == NULL) error_exit("Failed to allocate RawChunk buffer");
+	data = newData;
+	cap = newCap;
+}
 
 FastqReader::FastqReader(string filename, bool hasQuality, bool phred64, int bgzfThreadBudget){
 	mFilename = filename;
@@ -243,11 +269,8 @@ void FastqReader::getLine(string* line){
 	int start = mBufUsedLen;
 	int end = start;
 
-	while(end < mBufDataLen) {
-		if(mFastqBuf[end] != '\r' && mFastqBuf[end] != '\n')
-			end++;
-		else
-			break;
+	if(start < mBufDataLen) {
+		end = start + fastp_simd::findLineEnd(mFastqBuf + start, mBufDataLen - start);
 	}
 
 	// this line well contained in this buf, or this is the last buf
@@ -279,11 +302,8 @@ void FastqReader::getLine(string* line){
 				start++;
 			end = start;
 		}
-		while(end < mBufDataLen) {
-			if(mFastqBuf[end] != '\r' && mFastqBuf[end] != '\n')
-				end++;
-			else
-				break;
+		if(start < mBufDataLen) {
+			end = start + fastp_simd::findLineEnd(mFastqBuf + start, mBufDataLen - start);
 		}
 		// this line well contained in this buf
 		if(end < mBufDataLen || bufferFinished()) {
@@ -365,6 +385,66 @@ Read* FastqReader::read(){
 		return readInPool;
 	else
 		return new Read(name, sequence, strand, quality, mPhred64);
+}
+
+bool FastqReader::appendOneRecordFallback(RawChunk* chunk) {
+	if(mBufUsedLen >= mBufDataLen && bufferFinished()) return false;
+	getLine(&mTmpName);
+	while((mTmpName.empty() && !(mBufUsedLen >= mBufDataLen && bufferFinished())) || (!mTmpName.empty() && mTmpName[0] != '@')) {
+		getLine(&mTmpName);
+	}
+	if(mTmpName.empty()) return false;
+	getLine(&mTmpSeq);
+	getLine(&mTmpStrand);
+	getLine(&mTmpQual);
+
+	if (mTmpStrand.empty() || mTmpStrand[0] != '+') {
+		cerr << mTmpName << endl << "Expected '+', got " << mTmpStrand << endl
+		     << "Your FASTQ may be invalid, please check the tail of your FASTQ file" << endl;
+		return false;
+	}
+	if(mTmpQual.length() != mTmpSeq.length()) {
+		cerr << "ERROR: sequence and quality have different length:" << endl
+		     << mTmpName << endl << mTmpSeq << endl << mTmpStrand << endl << mTmpQual << endl
+		     << "Your FASTQ may be invalid, please check the tail of your FASTQ file" << endl;
+		return false;
+	}
+
+	const string* fields[4] = {&mTmpName, &mTmpSeq, &mTmpStrand, &mTmpQual};
+	for (int i = 0; i < 4; ++i) {
+		chunk->append(fields[i]->data(), fields[i]->size());
+		chunk->appendByte('\n');
+	}
+	chunk->count++;
+	return true;
+}
+
+bool FastqReader::readRawChunk(RawChunk* chunk, int maxReads) {
+	chunk->reset();
+	while (chunk->count < maxReads) {
+		if (mBufUsedLen >= mBufDataLen) {
+			if (bufferFinished()) return false;
+			readToBuf();
+			if (mBufDataLen == 0) {
+				if (bufferFinished()) return false;
+				continue;
+			}
+		}
+		int gotReads = 0, consumedBytes = 0;
+		bool hitAnomaly = false;
+		fastp_simd::sliceFastqChunk(mFastqBuf + mBufUsedLen, mBufDataLen - mBufUsedLen,
+		                            maxReads - chunk->count, gotReads, consumedBytes, hitAnomaly);
+		if (gotReads > 0) {
+			chunk->append(mFastqBuf + mBufUsedLen, static_cast<size_t>(consumedBytes));
+			mBufUsedLen += consumedBytes;
+			chunk->count += gotReads;
+			if (chunk->count >= maxReads) return true;
+		}
+		if (mBufUsedLen < mBufDataLen || hitAnomaly) {
+			if (!appendOneRecordFallback(chunk)) return false;
+		}
+	}
+	return true;
 }
 
 void FastqReader::close(){
