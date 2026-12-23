@@ -21,6 +21,14 @@ OverlapResult OverlapAnalysis::analyze(string*  r1, string*  r2, int diffLimit, 
     rcr2.resize(len2);
     fastp_simd::reverseComplement(r2->c_str(), &rcr2[0], len2);
     int len1 = r1->length();
+
+    // an overlap needs at least one base
+    overlapRequire = max(1, overlapRequire);
+    OverlapResult notOverlapped = {};
+    // no overlap can be longer than the shorter read
+    if (min(len1, len2) < overlapRequire)
+        return notOverlapped;
+
     // use the pointer directly for speed
     const char* str1 = r1->c_str();
     const char* str2 = rcr2.c_str();
@@ -45,7 +53,7 @@ OverlapResult OverlapAnalysis::analyze(string*  r1, string*  r2, int diffLimit, 
 
     // forward with no gap
     // a match of less than overlapRequire is considered as unconfident
-    while (offset < len1-overlapRequire) {
+    while (offset <= len1-overlapRequire) {
         // the overlap length of r1 & r2 when r2 is move right for offset
         overlap_len = min(len1 - offset, len2);
         int overlapDiffLimit = min(diffLimit, (int)(overlap_len * diffPercentLimit));
@@ -70,7 +78,7 @@ OverlapResult OverlapAnalysis::analyze(string*  r1, string*  r2, int diffLimit, 
     // this only happens when insert DNA is shorter than sequencing read length, and some adapter/primer is sequenced but not trimmed cleanly
     // we go reversely
     offset = 0;
-    while (offset > -(len2-overlapRequire)){
+    while (offset >= -(len2-overlapRequire)){
         // the overlap length of r1 & r2 when r2 is move right for offset
         overlap_len = min(len1,  len2- abs(offset));
         int overlapDiffLimit = min(diffLimit, (int)(overlap_len * diffPercentLimit));
@@ -88,10 +96,12 @@ OverlapResult OverlapAnalysis::analyze(string*  r1, string*  r2, int diffLimit, 
         offset -= 1;
     }
 
-    if(allowGap) {
+    // a gap can only be placed between two bases
+    overlapRequire = max(2, overlapRequire);
+    if(allowGap && min(len1, len2) >= overlapRequire) {
         // forward with one gap
         offset = 0;
-        while (offset < len1-overlapRequire) {
+        while (offset <= len1-overlapRequire) {
             // the overlap length of r1 & r2 when r2 is move right for offset
             overlap_len = min(len1 - offset, len2);
             int overlapDiffLimit = min(diffLimit, (int)(overlap_len * diffPercentLimit));
@@ -115,7 +125,7 @@ OverlapResult OverlapAnalysis::analyze(string*  r1, string*  r2, int diffLimit, 
 
         // reverse with one gap
         offset = 0;
-        while (offset > -(len2-overlapRequire)){
+        while (offset >= -(len2-overlapRequire)){
             // the overlap length of r1 & r2 when r2 is move right for offset
             overlap_len = min(len1,  len2- abs(offset));
             int overlapDiffLimit = min(diffLimit, (int)(overlap_len * diffPercentLimit));
@@ -138,11 +148,7 @@ OverlapResult OverlapAnalysis::analyze(string*  r1, string*  r2, int diffLimit, 
         }
     }
 
-    OverlapResult ov;
-    ov.overlapped = false;
-    ov.offset = ov.overlap_len = ov.diff = 0;
-    ov.hasGap = false;
-    return ov;
+    return notOverlapped;
 }
 
 Read* OverlapAnalysis::merge(Read* r1, Read* r2, OverlapResult ov) {
@@ -202,7 +208,34 @@ bool OverlapAnalysis::test(){
     string lateMismatchR2 = Sequence::reverseComplement(&lateMismatchRcr2);
     OverlapResult lateMismatchOv = OverlapAnalysis::analyze(&lateMismatchR1, &lateMismatchR2, 0, 30, 0.0);
 
+    // the overlap must have at least overlapRequire bases, also if one read is shorter than that
+    string left = "ACGTTGCAAGCTTAGGCATCCGATTACAGG";
+    string shared = "TTGACCGTAACTGGATCTCAAGCGTCATGC";
+    string right = "GGATATCCTGAGTCAACGTGCTTAACCGTA";
+    string longRead = left + shared;
+    string longRcMate = shared + right;
+    string longMate = Sequence::reverseComplement(&longRcMate);
+    string sharedMate = Sequence::reverseComplement(&shared);
+    string shortRead = longRead.substr(0, 20);
+    string shortMate = Sequence::reverseComplement(&shortRead);
+    OverlapResult exactOv = OverlapAnalysis::analyze(&longRead, &longMate, 0, 30, 0.0);
+    OverlapResult belowOv = OverlapAnalysis::analyze(&longRead, &longMate, 0, 31, 0.0);
+    OverlapResult sameOv = OverlapAnalysis::analyze(&shared, &sharedMate, 0, 30, 0.0);
+    // the insert is shorter than the reads, so both reads run into the adapter
+    string adapterRead = shared + left;
+    string adapterRcMate = right + shared;
+    string adapterMate = Sequence::reverseComplement(&adapterRcMate);
+    OverlapResult adapterOv = OverlapAnalysis::analyze(&adapterRead, &adapterMate, 0, 30, 0.0);
+    bool lengthLimit = exactOv.overlapped && exactOv.offset == 30 && exactOv.overlap_len == 30
+        && !belowOv.overlapped
+        && sameOv.overlapped && sameOv.offset == 0 && sameOv.overlap_len == 30
+        && adapterOv.overlapped && adapterOv.offset == -30 && adapterOv.overlap_len == 30
+        && !OverlapAnalysis::analyze(&longRead, &shortMate, 0, 30, 0.0).overlapped
+        && !OverlapAnalysis::analyze(&shortRead, &longMate, 0, 30, 0.0).overlapped
+        && !OverlapAnalysis::analyze(&longRead, &shortMate, 0, 30, 0.0, true).overlapped;
+
     return basic
+        && lengthLimit
         && lateMismatchOv.overlapped
         && lateMismatchOv.offset == 0
         && lateMismatchOv.overlap_len == 80
