@@ -1,6 +1,52 @@
 #include "adaptertrimmer.h"
+#include <stdint.h>
+#include <string.h>
 #include "matcher.h"
-#include "simd.h"
+
+namespace {
+
+// Portable C++11 8-byte SWAR mismatch count (exact for all 256 byte values).
+inline int countByteMismatches8(uint64_t a, uint64_t b) {
+    uint64_t x = a ^ b;
+    uint64_t nz = (x | ((x & 0x7F7F7F7F7F7F7F7FULL) + 0x7F7F7F7F7F7F7F7FULL)) & 0x8080808080808080ULL;
+    return static_cast<int>(((nz >> 7) * 0x0101010101010101ULL) >> 56);
+}
+
+inline int countMismatchesBoundedSwar(const char* a, const char* b, int compareLen, int allowedMismatch) {
+    int mismatch = 0, i = 0;
+    for (; i + 8 <= compareLen; i += 8) {
+        uint64_t va, vb;
+        memcpy(&va, a + i, 8);
+        memcpy(&vb, b + i, 8);
+        mismatch += countByteMismatches8(va, vb);
+        if (mismatch > allowedMismatch) return mismatch;
+    }
+    for (; i < compareLen; ++i) {
+        if (a[i] != b[i] && ++mismatch > allowedMismatch) return mismatch;
+    }
+    return mismatch;
+}
+
+// Sweeps L = 2..maxL in O(maxL) time and O(1) space, returning the largest
+// L in [minL, maxL] matching Matcher::matchWithOneInsertion(ins, norm, L, L/8 - 1), or -1.
+int findBestOneInsertionLen(const char* ins, const char* norm, int minL, int maxL) {
+    if (minL > maxL || maxL < 2) return -1;
+    int a = (ins[0] != norm[0]) ? 1 : 0;
+    int s = (ins[1] != norm[0]) ? 1 : 0;
+    int minVal = a - s;
+    int bestL = -1;
+    for (int L = 2; L <= maxL; ++L) {
+        s += (ins[L] != norm[L - 1]) ? 1 : 0;
+        if (L >= minL && s + minVal <= (L >> 3) - 1) bestL = L;
+        if (L < maxL) {
+            a += (ins[L - 1] != norm[L - 1]) ? 1 : 0;
+            if (a - s < minVal) minVal = a - s;
+        }
+    }
+    return bestL;
+}
+
+}  // namespace
 
 AdapterTrimmer::AdapterTrimmer(){
 }
@@ -82,55 +128,55 @@ bool AdapterTrimmer::trimBySequence(Read* r, FilterResult* fr, string& adapterse
         start = -3;
     else if(alen >= 8)
         start = -2;
+    uint64_t a0 = 0;
+    if (alen >= 8) memcpy(&a0, adata, 8);
     // we start from negative numbers since the Illumina adapter dimer usually have the first A skipped as A-tailing
     // try exact match with hamming distance (no insertion of deletion)
     for(pos = start; pos<rlen-matchReq; pos++) {
         int cmplen = min(rlen - pos, alen);
         int allowedMismatch = cmplen/allowOneMismatchForEach;
-        int startOffset = max(0, -pos);
-        int mismatch = fastp_simd::countMismatchesBounded(
-            adata + startOffset, rdata + startOffset + pos,
-            cmplen - startOffset, allowedMismatch);
-        bool matched = (mismatch <= allowedMismatch);
-        if(matched) {
+        int mismatch;
+        if (pos >= 0 && cmplen >= 8) {
+            uint64_t r0;
+            memcpy(&r0, rdata + pos, 8);
+            mismatch = countByteMismatches8(a0, r0);
+            if (mismatch <= allowedMismatch && cmplen > 8) {
+                mismatch += countMismatchesBoundedSwar(adata + 8, rdata + pos + 8,
+                                                       cmplen - 8, allowedMismatch - mismatch);
+            }
+        } else {
+            int startOffset = pos < 0 ? -pos : 0;
+            mismatch = countMismatchesBoundedSwar(adata + startOffset, rdata + startOffset + pos,
+                                                  cmplen - startOffset, allowedMismatch);
+        }
+        if(mismatch <= allowedMismatch) {
             found = true;
             break;
         }
-
     }
 
     // if failed to exact match, we try one gap
     // to lower computational cost, we only allow one gap, and it's much enough for short reads
     // we try insertion in the sequence
-    bool hasInsertion = false;
-    if(!found) {
-        for(pos = 0; pos<rlen-matchReq-1; pos++) {
-            int cmplen = min(rlen - pos - 1, alen);
-            int allowedMismatch = cmplen/allowOneMismatchForEach -1;
-            bool matched = Matcher::matchWithOneInsertion(rdata, adata, cmplen, allowedMismatch);
-            if(matched) {
-                found = true;
-                hasInsertion = true;
-                //cerr << ".";
-                break;
-            }
+    if(!found && rlen - matchReq - 1 > 0) {
+        int minL = max(min(matchReq + 1, alen), 8);
+        int maxL = min(rlen - 1, alen);
+        int bestL = findBestOneInsertionLen(rdata, adata, minL, maxL);
+        if (bestL >= 0) {
+            found = true;
+            pos = (bestL == maxL) ? 0 : (rlen - 1 - bestL);
         }
     }
 
     // if failed to exact match, and failed to match with one insertion in sequence
     // we then try deletion in the sequence
-    bool hasDeletion = false;
-    if(!found) {
-        for(pos = 0; pos<rlen-matchReq; pos++) {
-            int cmplen = min(rlen - pos, alen - 1);
-            int allowedMismatch = cmplen/allowOneMismatchForEach -1;
-            bool matched = Matcher::matchWithOneInsertion(adata, rdata, cmplen, allowedMismatch);
-            if(matched) {
-                found = true;
-                hasDeletion = true;
-                //cerr << "|";
-                break;
-            }
+    if(!found && rlen - matchReq > 0) {
+        int minL = max(min(matchReq + 1, alen - 1), 8);
+        int maxL = min(rlen, alen - 1);
+        int bestL = findBestOneInsertionLen(adata, rdata, minL, maxL);
+        if (bestL >= 0) {
+            found = true;
+            pos = (bestL == maxL) ? 0 : (rlen - bestL);
         }
     }
 
