@@ -5,12 +5,65 @@
 #include <functional>
 #include <thread>
 #include <chrono>
-#include <memory.h>
+#include <cstring>
 #include "util.h"
 #include "jsonreporter.h"
 #include "htmlreporter.h"
 #include "adaptertrimmer.h"
 #include "polyx.h"
+
+namespace {
+
+struct RecordSpan {
+    const char* namePtr; int nameLen;
+    const char* seqPtr;  int seqLen;
+    const char* strandPtr; int strandLen;
+    const char* qualPtr; int qualLen;
+};
+
+inline bool parseLine(const char*& ptr, const char* end, const char*& outPtr, int& outLen) {
+    const char* nl = static_cast<const char*>(memchr(ptr, '\n', static_cast<size_t>(end - ptr)));
+    if (!nl) return false;
+    outPtr = ptr;
+    outLen = static_cast<int>((nl > ptr && nl[-1] == '\r') ? (nl - ptr - 1) : (nl - ptr));
+    ptr = nl + 1;
+    return true;
+}
+
+inline bool parseRecordSpan(const char*& ptr, const char* end, RecordSpan& sp) {
+    if (!parseLine(ptr, end, sp.namePtr, sp.nameLen) || ptr >= end) return false;
+    if (!parseLine(ptr, end, sp.seqPtr, sp.seqLen) || ptr >= end) return false;
+    if (ptr + 1 < end && ptr[0] == '+' && ptr[1] == '\n') {
+        sp.strandPtr = ptr; sp.strandLen = 1; ptr += 2;
+    } else if (!parseLine(ptr, end, sp.strandPtr, sp.strandLen)) {
+        return false;
+    }
+    if (ptr >= end) return false;
+    if (ptr + sp.seqLen < end && ptr[sp.seqLen] == '\n') {
+        sp.qualPtr = ptr; sp.qualLen = sp.seqLen; ptr += sp.seqLen + 1;
+    } else if (ptr + sp.seqLen + 1 < end && ptr[sp.seqLen] == '\r' && ptr[sp.seqLen + 1] == '\n') {
+        sp.qualPtr = ptr; sp.qualLen = sp.seqLen; ptr += sp.seqLen + 2;
+    } else if (!parseLine(ptr, end, sp.qualPtr, sp.qualLen)) {
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+struct WorkerScratch {
+    Read workerRead;
+    std::vector<RecordSpan> spans;
+
+    WorkerScratch()
+        : workerRead(new string(), new string(), new string(), new string()) {
+        workerRead.mName->reserve(256);
+        workerRead.mSeq->reserve(512);
+        workerRead.mStrand->reserve(64);
+        workerRead.mQuality->reserve(512);
+        spans.reserve(PACK_SIZE);
+    }
+};
 
 SingleEndProcessor::SingleEndProcessor(Options* opt){
     mOptions = opt;
@@ -27,10 +80,12 @@ SingleEndProcessor::SingleEndProcessor(Options* opt){
         mDuplicate = new Duplicate(mOptions);
     }
 
+    mChunkLists = NULL;
+    mWorkerWakes = NULL;
+    mNumWorkers = 0;
     mPackReadCounter = 0;
     mPackProcessedCounter = 0;
-
-    mReadPool = new ReadPool(mOptions);
+    mReaderWaiting.store(false, std::memory_order_relaxed);
 }
 
 SingleEndProcessor::~SingleEndProcessor() {
@@ -39,11 +94,20 @@ SingleEndProcessor::~SingleEndProcessor() {
         delete mDuplicate;
         mDuplicate = NULL;
     }
-    if(mReadPool) {
-        delete mReadPool;
-        mReadPool = NULL;
+    if(mChunkLists != NULL) {
+        for(int t = 0; t < mNumWorkers; t++) {
+            if(mChunkLists[t] != NULL) {
+                while(mChunkLists[t]->canBeConsumed()) delete mChunkLists[t]->consume();
+                delete mChunkLists[t];
+            }
+        }
+        delete[] mChunkLists;
+        mChunkLists = NULL;
     }
-    delete[] mInputLists;
+    delete[] mWorkerWakes;
+    mWorkerWakes = NULL;
+    for(size_t i = 0; i < mFreeChunks.size(); ++i) delete mFreeChunks[i];
+    mFreeChunks.clear();
 }
 
 void SingleEndProcessor::initOutput() {
@@ -78,13 +142,15 @@ bool SingleEndProcessor::process(){
     if(!mOptions->split.enabled)
         initOutput();
 
-    mInputLists = new SingleProducerSingleConsumerList<ReadPack*>*[mOptions->thread];
+    mNumWorkers = mOptions->thread;
+    size_t ringCap = static_cast<size_t>(mPackInMemLimit) + 4;
+    mChunkLists = new BoundedSpscRing<RawChunk*>*[mNumWorkers];
+    mWorkerWakes = new WorkerWake[mNumWorkers];
 
     ThreadConfig** configs = new ThreadConfig*[mOptions->thread];
     for(int t=0; t<mOptions->thread; t++){
-        mInputLists[t] = new SingleProducerSingleConsumerList<ReadPack*>();
+        mChunkLists[t] = new BoundedSpscRing<RawChunk*>(ringCap);
         configs[t] = new ThreadConfig(mOptions, t, false);
-        configs[t]->setInputList(mInputLists[t]);
         initConfig(configs[t]);
     }
 
@@ -189,23 +255,61 @@ bool SingleEndProcessor::process(){
     return true;
 }
 
-void SingleEndProcessor::recycleToPool(int tid, Read* r) {
-    // failed to recycle, then delete it
-    if(!mReadPool->input(tid, r))
-        delete r;
+RawChunk* SingleEndProcessor::acquireChunk() {
+    {
+        std::lock_guard<std::mutex> lk(mChunkPoolMtx);
+        if (!mFreeChunks.empty()) {
+            RawChunk* c = mFreeChunks.back();
+            mFreeChunks.pop_back();
+            c->reset();
+            return c;
+        }
+    }
+    return new RawChunk();
 }
 
-bool SingleEndProcessor::processSingleEnd(ReadPack* pack, ThreadConfig* config){
+void SingleEndProcessor::releaseChunk(RawChunk* chunk) {
+    if (chunk == NULL) return;
+    static const size_t kMaxPooledChunkCap = 4u * 1024u * 1024u;
+    size_t maxPoolSize = static_cast<size_t>(mPackInMemLimit + mNumWorkers + 2);
+    {
+        std::lock_guard<std::mutex> lk(mChunkPoolMtx);
+        if (chunk->cap <= kMaxPooledChunkCap && mFreeChunks.size() < maxPoolSize) {
+            chunk->reset();
+            mFreeChunks.push_back(chunk);
+            return;
+        }
+    }
+    delete chunk;
+}
+
+bool SingleEndProcessor::processSingleEnd(RawChunk* chunk, ThreadConfig* config, WorkerScratch& scratch){
     // build output on stack strings, move to heap only when handing off to writers
     string outstr, failedOut;
-    outstr.reserve(pack->count * 320);
+    outstr.reserve(chunk->count * 320);
     int tid = config->getThreadId();
 
-    int readPassed = 0;
-    for(int p=0;p<pack->count;p++){
+    scratch.spans.clear();
+    const char* ptr = chunk->data;
+    const char* end = chunk->data + chunk->size;
+    for (int p = 0; p < chunk->count && ptr < end; ++p) {
+        RecordSpan sp;
+        if (!parseRecordSpan(ptr, end, sp)) break;
+        scratch.spans.push_back(sp);
+    }
 
-        // original read1
-        Read* or1 = pack->data[p];
+    int nReads = static_cast<int>(scratch.spans.size());
+    int readPassed = 0;
+    Read* or1 = &scratch.workerRead;
+    for(int p = 0; p < nReads; p++){
+        const RecordSpan& sp = scratch.spans[p];
+        or1->mName->assign(sp.namePtr, static_cast<size_t>(sp.nameLen));
+        or1->mSeq->assign(sp.seqPtr, static_cast<size_t>(sp.seqLen));
+        or1->mStrand->assign(sp.strandPtr, static_cast<size_t>(sp.strandLen));
+        or1->mQuality->assign(sp.qualPtr, static_cast<size_t>(sp.qualLen));
+        if(mOptions->phred64) {
+            or1->convertPhred64To33();
+        }
 
         // stats the original read before trimming
         config->getPreStats1()->statRead(or1);
@@ -220,7 +324,6 @@ bool SingleEndProcessor::processSingleEnd(ReadPack* pack, ThreadConfig* config){
 
         // filter by index
         if(mOptions->indexFilter.enabled && mFilter->filterByIndex(or1)) {
-            recycleToPool(tid, or1);
             continue;
         }
 
@@ -290,11 +393,13 @@ bool SingleEndProcessor::processSingleEnd(ReadPack* pack, ThreadConfig* config){
             }
         }
 
-        recycleToPool(tid, or1);
         // if no trimming applied, r1 should be identical to or1
         if(r1 != or1 && r1 != NULL)
-            recycleToPool(tid, r1);
+            delete r1;
     }
+
+    int processedCount = chunk->count;
+    releaseChunk(chunk);
 
     if(mOptions->split.enabled) {
         // split output by each worker thread
@@ -312,15 +417,13 @@ bool SingleEndProcessor::processSingleEnd(ReadPack* pack, ThreadConfig* config){
     if(mOptions->split.byFileLines)
         config->markProcessed(readPassed);
     else
-        config->markProcessed(pack->count);
+        config->markProcessed(processedCount);
 
-    // stack strings auto-cleanup - no manual delete needed
-
-    delete pack->data;
-    delete pack;
-
-    mPackProcessedCounter.fetch_add(1, std::memory_order_release);
-    mBackpressureCV.notify_all();
+    mPackProcessedCounter.fetch_add(1, std::memory_order_seq_cst);
+    if(mReaderWaiting.load(std::memory_order_seq_cst)) {
+        std::lock_guard<std::mutex> lk(mBackpressureMtx);
+        mBackpressureCV.notify_one();
+    }
 
     return true;
 }
@@ -330,133 +433,96 @@ void SingleEndProcessor::readerTask()
     if(mOptions->verbose)
         loginfo("start to load data");
     long lastReported = 0;
-    int slept = 0;
     long readNum = 0;
-    bool splitSizeReEvaluated = false;
-    Read** data = new Read*[PACK_SIZE];
-    memset(data, 0, sizeof(Read*)*PACK_SIZE);
     int cpus = std::thread::hardware_concurrency();
     int bgzfBudget = std::max(1, ((int)cpus - mOptions->thread - 3) / 1);  // -workers -reader -writer
     FastqReader reader(mOptions->in1, true, mOptions->phred64, bgzfBudget);
-    reader.setReadPool(mReadPool);
-    int count=0;
-    bool needToBreak = false;
+
     while(true){
-        Read* read = reader.read();
-        if(!read || needToBreak){
-            // the last pack
-            ReadPack* pack = new ReadPack;
-            pack->data = data;
-            pack->count = count;
-            mInputLists[mPackReadCounter % mOptions->thread]->produce(pack);
-            mPackReadCounter++;
-            mBackpressureCV.notify_all();
-            data = NULL;
-            if(read) {
-                delete read;
-                read = NULL;
-            }
-            break;
+        RawChunk* chunk = acquireChunk();
+        int maxReads = PACK_SIZE;
+        bool reachedLimit = false;
+        if(mOptions->readsToProcess > 0) {
+            long rem = mOptions->readsToProcess - readNum;
+            if(rem <= 0) reachedLimit = true;
+            else if(rem < PACK_SIZE) maxReads = static_cast<int>(rem);
         }
-        data[count] = read;
-        count++;
-        // configured to process only first N reads
-        if(mOptions->readsToProcess >0 && count + readNum >= mOptions->readsToProcess) {
-            needToBreak = true;
+
+        bool full = !reachedLimit && reader.readRawChunk(chunk, maxReads);
+        int targetTid = static_cast<int>(mPackReadCounter % static_cast<size_t>(mOptions->thread));
+        int chunkCount = chunk->count;
+        mChunkLists[targetTid]->produce(chunk);
+        mPackReadCounter++;
+        if(mWorkerWakes[targetTid].waiting.load(std::memory_order_seq_cst)) {
+            std::lock_guard<std::mutex> lk(mWorkerWakes[targetTid].mtx);
+            mWorkerWakes[targetTid].cv.notify_one();
         }
-        if(mOptions->verbose && count + readNum >= lastReported + 1000000) {
-            lastReported = count + readNum;
-            string msg = "loaded " + to_string((lastReported/1000000)) + "M reads";
-            loginfo(msg);
+
+        readNum += chunkCount;
+        if(mOptions->verbose && readNum >= lastReported + 1000000) {
+            lastReported = readNum;
+            loginfo("loaded " + to_string(lastReported / 1000000) + "M reads");
         }
-        // a full pack
-        if(count == PACK_SIZE || needToBreak){
-            ReadPack* pack = new ReadPack;
-            pack->data = data;
-            pack->count = count;
-            mInputLists[mPackReadCounter % mOptions->thread]->produce(pack);
-            mPackReadCounter++;
-            mBackpressureCV.notify_all();
-            //re-initialize data for next pack
-            data = new Read*[PACK_SIZE];
-            memset(data, 0, sizeof(Read*)*PACK_SIZE);
-            // if the processor is far behind this reader, sleep and wait to limit memory usage
-            {
-                std::unique_lock<std::mutex> lk(mBackpressureMtx);
-                while( mPackReadCounter - mPackProcessedCounter.load(std::memory_order_acquire) > mPackInMemLimit){
-                    slept++;
-                    mBackpressureCV.wait_for(lk, std::chrono::milliseconds(1));
-                }
+        if(reachedLimit || !full) break;
+
+        if(static_cast<long>(mPackReadCounter) -
+               mPackProcessedCounter.load(std::memory_order_acquire) > mPackInMemLimit) {
+            std::unique_lock<std::mutex> lk(mBackpressureMtx);
+            mReaderWaiting.store(true, std::memory_order_seq_cst);
+            mBackpressureCV.wait(lk, [&]() {
+                return static_cast<long>(mPackReadCounter) -
+                       mPackProcessedCounter.load(std::memory_order_seq_cst) <= mPackInMemLimit;
+            });
+            mReaderWaiting.store(false, std::memory_order_relaxed);
+        }
+
+        if(readNum > 0 && readNum % (PACK_SIZE * mPackInMemLimit) == 0 && mLeftWriter) {
+            std::unique_lock<std::mutex> lk(mBackpressureMtx);
+            while(mLeftWriter->bufferLength() > mPackInMemLimit) {
+                mBackpressureCV.wait_for(lk, std::chrono::milliseconds(1));
             }
-            readNum += count;
-            // if the writer threads are far behind this reader, sleep and wait
-            // check this only when necessary
-            if(readNum % (PACK_SIZE * mPackInMemLimit) == 0 && mLeftWriter) {
-                std::unique_lock<std::mutex> lk(mBackpressureMtx);
-                while(mLeftWriter->bufferLength() > mPackInMemLimit) {
-                    slept++;
-                    mBackpressureCV.wait_for(lk, std::chrono::milliseconds(1));
-                }
-            }
-            // reset count to 0
-            count = 0;
-            // re-evaluate split size
-            // TODO: following codes are commented since it may cause threading related conflicts in some systems
-            /*if(mOptions->split.needEvaluation && !splitSizeReEvaluated && readNum >= mOptions->split.size) {
-                splitSizeReEvaluated = true;
-                // greater than the initial evaluation
-                if(readNum >= 1024*1024) {
-                    size_t bytesRead;
-                    size_t bytesTotal;
-                    reader.getBytes(bytesRead, bytesTotal);
-                    mOptions->split.size *=  (double)bytesTotal / ((double)bytesRead * (double) mOptions->split.number);
-                    if(mOptions->split.size <= 0)
-                        mOptions->split.size = 1;
-                }
-            }*/
         }
     }
 
-    for(int t=0; t<mOptions->thread; t++)
-        mInputLists[t]->setProducerFinished();
+    for(int t = 0; t < mOptions->thread; t++) {
+        std::lock_guard<std::mutex> lk(mWorkerWakes[t].mtx);
+        mChunkLists[t]->setProducerFinished();
+        mWorkerWakes[t].cv.notify_one();
+    }
 
-    //std::unique_lock<std::mutex> lock(mRepo.readCounterMtx);
     mReaderFinished.store(true, std::memory_order_release);
     if(mOptions->verbose) {
         loginfo("Loading completed with " + to_string(mPackReadCounter) + " packs");
     }
-    //lock.unlock();
-
-    // if the last data initialized is not used, free it
-    if(data != NULL)
-        delete[] data;
 }
 
 void SingleEndProcessor::processorTask(ThreadConfig* config)
 {
-    SingleProducerSingleConsumerList<ReadPack*>* input = config->getLeftInput();
+    int tid = config->getThreadId();
+    BoundedSpscRing<RawChunk*>* input = mChunkLists[tid];
+    WorkerWake& wake = mWorkerWakes[tid];
+    WorkerScratch scratch;
+
     while(true) {
-        if(config->canBeStopped()){
-            break;
-        }
+        if(config->canBeStopped()) break;
         while(input->canBeConsumed()) {
-            ReadPack* data = input->consume();
-            processSingleEnd(data, config);
+            processSingleEnd(input->consume(), config, scratch);
         }
         if(input->isProducerFinished()) {
             if(!input->canBeConsumed()) {
-                if(mOptions->verbose) {
-                    string msg = "thread " + to_string(config->getThreadId() + 1) + " data processing completed";
-                    loginfo(msg);
-                }
+                if(mOptions->verbose)
+                    loginfo("thread " + to_string(tid + 1) + " data processing completed");
                 break;
             }
         } else {
-            std::unique_lock<std::mutex> lk(mBackpressureMtx);
-            mBackpressureCV.wait_for(lk, std::chrono::milliseconds(1));
+            std::unique_lock<std::mutex> lk(wake.mtx);
+            wake.waiting.store(true, std::memory_order_seq_cst);
+            wake.cv.wait(lk, [&]() {
+                return input->canBeConsumedSeqCst() || input->isProducerFinishedSeqCst();
+            });
+            wake.waiting.store(false, std::memory_order_relaxed);
         }
     }
-    input->setConsumerFinished();
 
     if(mFinishedThreads.fetch_add(1, std::memory_order_release) + 1 == mOptions->thread) {
         if(mLeftWriter)
@@ -466,8 +532,7 @@ void SingleEndProcessor::processorTask(ThreadConfig* config)
     }
 
     if(mOptions->verbose) {
-        string msg = "thread " + to_string(config->getThreadId() + 1) + " finished";
-        loginfo(msg);
+        loginfo("thread " + to_string(tid + 1) + " finished");
     }
 }
 
