@@ -1,9 +1,30 @@
 #include "stats.h"
 #include <memory.h>
+#include <stdint.h>
 #include <sstream>
 #include "util.h"
 
 #define KMER_LEN 5
+
+// Branchless base-to-value lookup (A=0, T=1, C=2, G=3, else=-1)
+static const int8_t BASE2VAL[256] = {
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1, 0,-1, 2,-1,-1,-1, 3,-1,-1,-1,-1,-1,-1,-1,-1, // A=0, C=2, G=3
+    -1,-1,-1,-1, 1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, // T=1
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+};
 
 Stats::Stats(Options* opt, bool isRead2, int guessedCycles, int bufferMargin){
     mOptions = opt;
@@ -32,15 +53,16 @@ Stats::Stats(Options* opt, bool isRead2, int guessedCycles, int bufferMargin){
     mBufLen = guessedCycles + bufferMargin;
 
     for(int i=0; i<8; i++){
-        mQ20Bases[i] = 0;
-        mQ30Bases[i] = 0;
         mBaseContents[i] = 0;
     }
 
-    // Single allocation for all 34 cycle arrays
-    mCycleBuffer = new long[(long)CYCLE_ARRAY_COUNT * mBufLen];
-    memset(mCycleBuffer, 0, sizeof(long) * CYCLE_ARRAY_COUNT * mBufLen);
-    setCyclePointers(mBufLen);
+    if(mBufLen > 0) {
+        size_t totalElems = static_cast<size_t>(mBufLen) * 8;
+        mCycleStats = new CycleBaseStat[totalElems];
+        memset(mCycleStats, 0, sizeof(CycleBaseStat) * totalElems);
+    } else {
+        mCycleStats = NULL;
+    }
 
     mKmerBufLen = 2<<(KMER_LEN * 2);
     mKmer = new long[mKmerBufLen];
@@ -51,40 +73,26 @@ Stats::Stats(Options* opt, bool isRead2, int guessedCycles, int bufferMargin){
     initOverRepSeq();
 }
 
-void Stats::setCyclePointers(int bufLen) {
-    for(int i=0; i<8; i++){
-        mCycleQ30Bases[i]    = mCycleBuffer + (0*8 + i) * (long)bufLen;
-        mCycleQ20Bases[i]    = mCycleBuffer + (1*8 + i) * (long)bufLen;
-        mCycleBaseContents[i]= mCycleBuffer + (2*8 + i) * (long)bufLen;
-        mCycleBaseQual[i]    = mCycleBuffer + (3*8 + i) * (long)bufLen;
-    }
-    mCycleTotalBase = mCycleBuffer + 32 * (long)bufLen;
-    mCycleTotalQual = mCycleBuffer + 33 * (long)bufLen;
-}
-
 void Stats::extendBuffer(int newBufLen){
     if(newBufLen <= mBufLen)
         return ;
 
-    long* newBuffer = new long[(long)CYCLE_ARRAY_COUNT * newBufLen];
-    memset(newBuffer, 0, sizeof(long) * CYCLE_ARRAY_COUNT * newBufLen);
-
-    // Copy each of the 34 old arrays into their new positions
-    for(int a=0; a<CYCLE_ARRAY_COUNT; a++){
-        memcpy(newBuffer + a * (long)newBufLen,
-               mCycleBuffer + a * (long)mBufLen,
-               sizeof(long) * mBufLen);
+    size_t oldElems = static_cast<size_t>(mBufLen) * 8;
+    size_t newElems = static_cast<size_t>(newBufLen) * 8;
+    CycleBaseStat* newBuffer = new CycleBaseStat[newElems];
+    if(mBufLen > 0) {
+        memcpy(newBuffer, mCycleStats, sizeof(CycleBaseStat) * oldElems);
     }
+    memset(newBuffer + oldElems, 0, sizeof(CycleBaseStat) * (newElems - oldElems));
 
-    delete[] mCycleBuffer;
-    mCycleBuffer = newBuffer;
-    setCyclePointers(newBufLen);
+    delete[] mCycleStats;
+    mCycleStats = newBuffer;
     mBufLen = newBufLen;
 }
 
 Stats::~Stats() {
-    delete[] mCycleBuffer;
-    mCycleBuffer = NULL;
+    delete[] mCycleStats;
+    mCycleStats = NULL;
 
     // delete memory of curves
     map<string, double*>::iterator iter;
@@ -104,37 +112,37 @@ void Stats::summarize(bool forced) {
         return;
 
     // first get the cycle and count total bases
+    mCycles = mBufLen;
+    vector<long> cycleTotalBase(static_cast<size_t>(mBufLen), 0);
+    vector<long> cycleTotalQual(static_cast<size_t>(mBufLen), 0);
     for(int c=0; c<mBufLen; c++) {
-        mBases += mCycleTotalBase[c];
-        if (mCycleTotalBase[c] == 0){
+        const CycleBaseStat* row = mCycleStats + static_cast<size_t>(c) * 8;
+        long totBase = 0, totQual = 0;
+        for(int b=0; b<8; b++) {
+            totBase += row[b].count;
+            totQual += row[b].qual;
+        }
+        if (totBase == 0) {
             mCycles = c;
             break;
         }
-    }
-    if(mCycleTotalBase[mBufLen-1]>0)
-        mCycles = mBufLen;
-
-    // Q20, Q30, base content
-    for(int i=0; i<8; i++) {
-        for(int c=0; c<mCycles; c++) {
-            mQ20Bases[i] += mCycleQ20Bases[i][c];
-            mQ30Bases[i] += mCycleQ30Bases[i][c];
-            mBaseContents[i] += mCycleBaseContents[i][c];
-        }
-        mQ20Total += mQ20Bases[i];
-        mQ30Total += mQ30Bases[i];
+        cycleTotalBase[c] = totBase;
+        cycleTotalQual[c] = totQual;
+        mBases += totBase;
+        for(int b=0; b<8; b++) mBaseContents[b] += row[b].count;
     }
 
+    // Q20, Q30, Q40 from quality histogram
+    for(int q='5'; q<128; q++) mQ20Total += mBaseQualHistogram[q];
+    for(int q='?'; q<128; q++) mQ30Total += mBaseQualHistogram[q];
     for(char c=40; c<127-33; c++) {
         mQ40Total += mBaseQualHistogram[c+33];
     }
 
-
     // quality curve for mean qual
     double* meanQualCurve = new double[mCycles];
-    memset(meanQualCurve, 0, sizeof(double)*mCycles);
     for(int c=0; c<mCycles; c++) {
-        meanQualCurve[c] = (double)mCycleTotalQual[c] / (double)mCycleTotalBase[c];
+        meanQualCurve[c] = (double)cycleTotalQual[c] / (double)cycleTotalBase[c];
     }
     mQualityCurves["mean"] = meanQualCurve;
 
@@ -142,18 +150,13 @@ void Stats::summarize(bool forced) {
     char alphabets[5] = {'A', 'T', 'C', 'G', 'N'};
     for(int i=0; i<5; i++) {
         char base = alphabets[i];
-        // get last 3 bits
-        char b = base & 0x07;
+        int b = base & 0x07;
         double* qualCurve = new double[mCycles];
-        memset(qualCurve, 0, sizeof(double)*mCycles);
         double* contentCurve = new double[mCycles];
-        memset(contentCurve, 0, sizeof(double)*mCycles);
         for(int c=0; c<mCycles; c++) {
-            if(mCycleBaseContents[b][c] == 0)
-                qualCurve[c] = meanQualCurve[c];
-            else
-                qualCurve[c] = (double)mCycleBaseQual[b][c] / (double)mCycleBaseContents[b][c];
-            contentCurve[c] = (double)mCycleBaseContents[b][c] / (double)mCycleTotalBase[c];
+            const CycleBaseStat& st = mCycleStats[static_cast<size_t>(c) * 8 + b];
+            qualCurve[c] = (st.count == 0) ? meanQualCurve[c] : (double)st.qual / (double)st.count;
+            contentCurve[c] = (double)st.count / (double)cycleTotalBase[c];
         }
         mQualityCurves[string(1, base)] = qualCurve;
         mContentCurves[string(1, base)] = contentCurve;
@@ -161,11 +164,11 @@ void Stats::summarize(bool forced) {
 
     // GC content curve
     double* gcContentCurve = new double[mCycles];
-    memset(gcContentCurve, 0, sizeof(double)*mCycles);
-    char gBase = 'G' & 0x07;
-    char cBase = 'C' & 0x07;
+    int gBase = 'G' & 0x07;
+    int cBase = 'C' & 0x07;
     for(int c=0; c<mCycles; c++) {
-        gcContentCurve[c] = (double)(mCycleBaseContents[gBase][c] + mCycleBaseContents[cBase][c]) / (double)mCycleTotalBase[c];
+        const CycleBaseStat* row = mCycleStats + static_cast<size_t>(c) * 8;
+        gcContentCurve[c] = (double)(row[gBase].count + row[cBase].count) / (double)cycleTotalBase[c];
     }
     mContentCurves["GC"] = gcContentCurve;
 
@@ -200,71 +203,23 @@ void Stats::statRead(Read* r) {
     const char* qualstr = r->mQuality->c_str();
 
     int kmer = 0;
-    bool needFullCompute = true;
-    for(int i=0; i<len; i++) {
-        char base = seqstr[i];
-        char qual = qualstr[i];
-        // get last 3 bits
-        char b = base & 0x07;
+    int validRun = 0;
+    CycleBaseStat* row = mCycleStats;
+    for(int i=0; i<len; ++i, row += 8) {
+        unsigned char base = static_cast<unsigned char>(seqstr[i]);
+        unsigned char qual = static_cast<unsigned char>(qualstr[i]);
+        if(qual < 128) mBaseQualHistogram[qual]++;
+        CycleBaseStat& st = row[base & 0x07];
+        st.count++;
+        st.qual += static_cast<int>(qual) - 33;
 
-        const char q20 = '5';
-        const char q30 = '?';
-
-        mBaseQualHistogram[qual]++;
-
-        if(qual >= q30) {
-            mCycleQ30Bases[b][i]++;
-            mCycleQ20Bases[b][i]++;
-        } else if(qual >= q20) {
-            mCycleQ20Bases[b][i]++;
-        }
-
-        mCycleBaseContents[b][i]++;
-        mCycleBaseQual[b][i] += (qual-33);
-
-        mCycleTotalBase[i]++;
-        mCycleTotalQual[i] += (qual-33);
-
-        if(base == 'N'){
-            needFullCompute = true;
-            continue;
-        }
-
-        // 5 bases required for kmer computing
-        if(i<4)
-            continue;
-
-        // calc 5 KMER
-        // 0x3FC == 0011 1111 1100
-        if(!needFullCompute){
-            int val = base2val(base);
-            if(val < 0){
-                needFullCompute = true;
-                continue;
-            } else {
-                kmer = ((kmer<<2) & 0x3FC ) | val;
-                mKmer[kmer]++;
-            }
+        int val = BASE2VAL[base];
+        if(val >= 0) {
+            kmer = ((kmer << 2) & 0x3FC) | val;
+            if(++validRun >= 5) mKmer[kmer]++;
         } else {
-            bool valid = true;
-            kmer = 0;
-            for(int k=0; k<5; k++) {
-                int val = base2val(seqstr[i - 4 + k]);
-                if(val < 0) {
-                    valid = false;
-                    break;
-                }
-                kmer = ((kmer<<2) & 0x3FC ) | val;
-            }
-            if(!valid) {
-                needFullCompute = true;
-                continue;
-            } else {
-                mKmer[kmer]++;
-                needFullCompute = false;
-            }
+            validRun = 0;
         }
-
     }
 
     // do overrepresentation analysis for 1 of every 100 reads
@@ -289,26 +244,6 @@ void Stats::statRead(Read* r) {
 
     mReads++;
 }
-
-// Branchless base-to-value lookup (A=0, T=1, C=2, G=3, else=-1)
-static const int BASE2VAL[256] = {
-    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, // 0x00-0x0F
-    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, // 0x10-0x1F
-    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, // 0x20-0x2F
-    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, // 0x30-0x3F
-    -1, 0,-1, 2,-1,-1,-1, 3,-1,-1,-1,-1,-1,-1,-1,-1, // 0x40-0x4F: A=0, C=2, G=3
-    -1,-1,-1,-1, 1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, // 0x50-0x5F: T=1
-    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, // 0x60-0x6F
-    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, // 0x70-0x7F
-    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, // 0x80-0x8F
-    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, // 0x90-0x9F
-    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, // 0xA0-0xAF
-    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, // 0xB0-0xBF
-    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, // 0xC0-0xCF
-    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, // 0xD0-0xDF
-    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, // 0xE0-0xEF
-    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, // 0xF0-0xFF
-};
 
 int Stats::base2val(char base) {
     return BASE2VAL[static_cast<unsigned char>(base)];
@@ -896,28 +831,16 @@ Stats* Stats::merge(vector<Stats*>& list) {
         s->mLengthSum += list[t]->mLengthSum;
     }
 
-    // merge per cycle counting for different bases
-    // Loop reordered to i->j->t for better temporal locality:
-    // keeps destination s->mCycle*[i][j] in register across the inner t loop
-    for(int i=0; i<8; i++){
-        for(int j=0; j<cycles; j++) {
-            for(int t=0; t<list.size(); t++) {
-                if(j < list[t]->getCycles()) {
-                    s->mCycleQ30Bases[i][j] += list[t]->mCycleQ30Bases[i][j];
-                    s->mCycleQ20Bases[i][j] += list[t]->mCycleQ20Bases[i][j];
-                    s->mCycleBaseContents[i][j] += list[t]->mCycleBaseContents[i][j];
-                    s->mCycleBaseQual[i][j] += list[t]->mCycleBaseQual[i][j];
+    // merge per-cycle base counts and quality sums
+    for(int c = 0; c < cycles; c++) {
+        CycleBaseStat* dstRow = s->mCycleStats + static_cast<size_t>(c) * 8;
+        for(size_t t = 0; t < list.size(); t++) {
+            if(c < list[t]->getCycles()) {
+                const CycleBaseStat* srcRow = list[t]->mCycleStats + static_cast<size_t>(c) * 8;
+                for(int b = 0; b < 8; b++) {
+                    dstRow[b].count += srcRow[b].count;
+                    dstRow[b].qual += srcRow[b].qual;
                 }
-            }
-        }
-    }
-
-    // merge per cycle counting for all bases (j->t order)
-    for(int j=0; j<cycles; j++) {
-        for(int t=0; t<list.size(); t++) {
-            if(j < list[t]->getCycles()) {
-                s->mCycleTotalBase[j] += list[t]->mCycleTotalBase[j];
-                s->mCycleTotalQual[j] += list[t]->mCycleTotalQual[j];
             }
         }
     }
