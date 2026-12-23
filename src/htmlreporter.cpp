@@ -228,7 +228,8 @@ void HtmlReporter::printSummary(ofstream& ofs, FilterResult* result, Stats* preS
 void HtmlReporter::reportInsertSize(ofstream& ofs, int isizeLimit) {
     if(isizeLimit<1)
         isizeLimit = 1;
-    int total = min(mOptions->insertSizeMax, isizeLimit);
+    // isizeLimit is the largest insert size that can be detected, so include it
+    int total = min(mOptions->insertSizeMax, isizeLimit + 1);
     long *x = new long[total];
     double allCount = 0;
     for(int i=0; i<total; i++) {
