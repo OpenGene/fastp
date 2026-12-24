@@ -118,7 +118,7 @@ Read* Filter::trimAndCut(Read* r, int front, int tail, int& frontTrimmed) {
         }
 
         // the trimming in front is forwarded and rlen is recalculated
-        if(s >0 )
+        if(s > front)
             s = s+w-1;
         while(s<l && seq[s] == 'N')
             s++;
@@ -186,7 +186,7 @@ Read* Filter::trimAndCut(Read* r, int front, int tail, int& frontTrimmed) {
                 break;
         }
 
-        if(t < l-1)
+        if(t < l-tail-1)
             t = t-w+1;
         while(t>=0 && seq[t] == 'N')
             t--;
@@ -259,6 +259,24 @@ bool Filter::test() {
     Read* ret = filter.trimAndCut(&r, 0, 1, frontTrimmed);
     ret->print();
     
-    return *ret->mSeq == "CCCCCCCCCCCCCCCCCCCCCCCCCCCC"
-        && *ret->mQuality == "CCCCCCCCCCC////CCCCCCCCCCCCC";
+    if(*ret->mSeq != "CCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+        || *ret->mQuality != "CCCCCCCCCCC////CCCCCCCCCCCCC")
+        return false;
+
+    // quality cutting should not drop more bases if all of them are good after the fixed trimming
+    Read r2("@name",
+        "ACGTACGTACGTACGTACGT",
+        "+",
+        "IIIIIIIIIIIIIIIIIIII");
+    ret = filter.trimAndCut(&r2, 5, 3, frontTrimmed);
+    if(ret == NULL || *ret->mSeq != "CGTACGTACGTA" || frontTrimmed != 5)
+        return false;
+
+    // low quality bases next to the fixed trimming should still be dropped
+    Read r3("@name",
+        "ACGTACGTACGTACGTACGTACGT",
+        "+",
+        "IIIII////IIIIII////IIIII");
+    ret = filter.trimAndCut(&r3, 5, 5, frontTrimmed);
+    return ret != NULL && *ret->mSeq == "CGTACG" && frontTrimmed == 9;
 }
