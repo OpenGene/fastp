@@ -175,6 +175,8 @@ void FastqReader::readToBufIgzip(){
 }
 
 void FastqReader::readToBuf() {
+	// the previous buffer may have ended between the \r and the \n of one line break
+	bool endedWithCR = mBufDataLen > 0 && mFastqBuf[mBufDataLen-1] == '\r';
 	mBufDataLen = 0;
 	if(mBgzfReader) {
 		mBufDataLen = mBgzfReader->read(mFastqBuf, FQ_BUF_SIZE);
@@ -185,6 +187,8 @@ void FastqReader::readToBuf() {
 			mBufDataLen = fread(mFastqBuf, 1, FQ_BUF_SIZE, mFile);
 	}
 	mBufUsedLen = 0;
+	if(endedWithCR && mBufDataLen > 0 && mFastqBuf[0] == '\n')
+		mBufUsedLen = 1;
 
 	if(bufferFinished() && mBufDataLen>0) {
 		if(mFastqBuf[mBufDataLen-1] != '\n')
@@ -281,7 +285,7 @@ void FastqReader::getLine(string* line){
 		// skip \n or \r
 		end++;
 		// handle \r\n
-		if(end < mBufDataLen-1 && mFastqBuf[end-1]=='\r' && mFastqBuf[end] == '\n')
+		if(end < mBufDataLen && mFastqBuf[end-1]=='\r' && mFastqBuf[end] == '\n')
 			end++;
 
 		mBufUsedLen = end;
@@ -294,14 +298,8 @@ void FastqReader::getLine(string* line){
 
 	while(true) {
 		readToBuf();
-		start = 0;
-		end = 0;
-		// handle the case that \r or \n in the start of buf
-		if(line->empty()) {
-			while(start < mBufDataLen && (mFastqBuf[start] == '\r' || mFastqBuf[start] == '\n'))
-				start++;
-			end = start;
-		}
+		start = mBufUsedLen;
+		end = start;
 		if(start < mBufDataLen) {
 			end = start + fastp_simd::findLineEnd(mFastqBuf + start, mBufDataLen - start);
 		}
@@ -313,14 +311,14 @@ void FastqReader::getLine(string* line){
 			// skip \n or \r
 			end++;
 			// handle \r\n
-			if(end < mBufDataLen-1 && mFastqBuf[end] == '\n')
+			if(end < mBufDataLen && mFastqBuf[end-1]=='\r' && mFastqBuf[end] == '\n')
 				end++;
 
 			mBufUsedLen = end;
 			return;
 		}
 		// even this new buf is not enough, although impossible
-		line->append(mFastqBuf+start, mBufDataLen);
+		line->append(mFastqBuf+start, mBufDataLen - start);
 	}
 
 	return;
