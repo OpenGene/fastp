@@ -711,10 +711,8 @@ bool PairEndProcessor::processPairEnd(ReadPack* leftPack, ReadPack* rightPack, T
 void PairEndProcessor::statInsertSize(Read* r1, Read* r2, OverlapResult& ov, int frontTrimmed1, int frontTrimmed2) {
     int isize = mOptions->insertSizeMax;
     if(ov.overlapped) {
-        if(ov.offset > 0)
-            isize = r1->length() + r2->length() - ov.overlap_len + frontTrimmed1 + frontTrimmed2;
-        else
-            isize = ov.overlap_len + frontTrimmed1 + frontTrimmed2;
+        // from the start of R1 to the start of R2
+        isize = ov.offset + r2->length() + frontTrimmed1 + frontTrimmed2;
     }
 
     if(isize > mOptions->insertSizeMax)

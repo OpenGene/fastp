@@ -61,14 +61,15 @@ bool AdapterTrimmer::trimByOverlapAnalysis(Read* r1, Read* r2, FilterResult* fr,
 }
 
 bool AdapterTrimmer::trimByOverlapAnalysis(Read* r1, Read* r2, FilterResult* fr, OverlapResult ov, int frontTrimmed1, int frontTrimmed2) {
-    int ol = ov.overlap_len;
-    if(ov.overlapped && ov.offset < 0) {
+    // the insert ends where R2 starts, which is not the end of the overlap if one read is shorter than the insert
+    int insertLen = ov.offset + r2->length();
+    if(ov.overlapped && (ov.offset < 0 || r1->length() > insertLen + frontTrimmed2)) {
 
         //5'      ......frontTrimmed1......|------------------------------------------|----- 3'
         //3' -----|-------------------------------------------|......frontTrimmed2.....      5'
 
-        int len1 = min(r1->length(), ol + frontTrimmed2);
-        int len2 = min(r2->length(), ol + frontTrimmed1);
+        int len1 = min(r1->length(), insertLen + frontTrimmed2);
+        int len2 = min(r2->length(), insertLen + frontTrimmed1);
         string adapter1 = r1->mSeq->substr(len1, r1->length() - len1);
         string adapter2 = r2->mSeq->substr(len2, r2->length() - len2);
 
@@ -225,6 +226,34 @@ bool AdapterTrimmer::test() {
     if (*read.mSeq != "TTTTAACCCCCCCCCCCCCCCCCCCCCCCCCCCCAATTTTAAAATTTTCCCCGGGG") {
         cerr << read.mSeq << endl;
         return false;
+    }
+
+    // one read is shorter than the insert, for example after quality trimming
+    string insert = "ACGTTGCAAGCTTAGGCATCCGATTACAGGTTGACCGTAACTGGATCTCAAGCGTCATGC";
+    string rcInsert = Sequence::reverseComplement(&insert);
+    string adapterR1 = "AGATCGGAAGAGCACACGTC";
+    string adapterR2 = "AGATCGGAAGAGCGTCGTGT";
+    string longR1 = insert + adapterR1;
+    string longR2 = rcInsert + adapterR2;
+    string qual(80, 'E');
+    FilterResult fr(NULL, true);
+    {
+        // R1 has 40 bases of the 60 bp insert, R2 still has the full insert and must keep it
+        Read r1("@name", insert.substr(0, 40).c_str(), "+", qual.substr(0, 40).c_str());
+        Read r2("@name", longR2.c_str(), "+", qual.c_str());
+        if(!AdapterTrimmer::trimByOverlapAnalysis(&r1, &r2, &fr, 5, 30, 0.2))
+            return false;
+        if(*r1.mSeq != insert.substr(0, 40) || *r2.mSeq != rcInsert)
+            return false;
+    }
+    {
+        // R2 has 40 bases of the 60 bp insert, R1 runs through the insert into the adapter
+        Read r1("@name", longR1.c_str(), "+", qual.c_str());
+        Read r2("@name", rcInsert.substr(0, 40).c_str(), "+", qual.substr(0, 40).c_str());
+        if(!AdapterTrimmer::trimByOverlapAnalysis(&r1, &r2, &fr, 5, 30, 0.2))
+            return false;
+        if(*r1.mSeq != insert || *r2.mSeq != rcInsert.substr(0, 40))
+            return false;
     }
 
     return true;
