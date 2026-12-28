@@ -151,19 +151,19 @@ Read* OverlapAnalysis::merge(Read* r1, Read* r2, OverlapResult ov) {
         return NULL;
 
     int len1 = ol + max(0, ov.offset);
-    int len2 = 0; 
-    if(ov.offset > 0)
-        len2 = r2->length() - ol;
+    // the part of R2 that extends beyond R1, it's skipped if R1 covers the whole insert
+    int start2 = ol + max(0, -ov.offset);
+    int len2 = r2->length() - start2;
 
     Read* rr2 = r2->reverseComplement();
     string mergedSeq = r1->mSeq->substr(0, len1);
-    if(ov.offset > 0) {
-        mergedSeq += rr2->mSeq->substr(ol, len2);
+    if(len2 > 0) {
+        mergedSeq += rr2->mSeq->substr(start2, len2);
     }
 
     string mergedQual = r1->mQuality->substr(0, len1);
-    if(ov.offset > 0) {
-        mergedQual += rr2->mQuality->substr(ol, len2);
+    if(len2 > 0) {
+        mergedQual += rr2->mQuality->substr(start2, len2);
     }
 
     delete rr2;
@@ -202,7 +202,19 @@ bool OverlapAnalysis::test(){
     string lateMismatchR2 = Sequence::reverseComplement(&lateMismatchRcr2);
     OverlapResult lateMismatchOv = OverlapAnalysis::analyze(&lateMismatchR1, &lateMismatchR2, 0, 30, 0.0);
 
+    // R1 is shorter than the insert, so the end of the merged read must come from R2
+    string insert = "ACGTTGCAAGCTTAGGCATCCGATTACAGGTTGACCGTAACTGGATCTCAAGCGTCATGC";
+    string rcInsert = Sequence::reverseComplement(&insert);
+    string insertQual(60, 'E');
+    Read shortR1("@name", insert.substr(0, 40).c_str(), "+", insertQual.substr(0, 40).c_str());
+    Read fullR2("@name", rcInsert.c_str(), "+", insertQual.c_str());
+    OverlapResult shortOv = OverlapAnalysis::analyze(&shortR1, &fullR2, 5, 30, 0.2);
+    Read* shortMerged = OverlapAnalysis::merge(&shortR1, &fullR2, shortOv);
+    bool mergedFully = shortMerged && *shortMerged->mSeq == insert && *shortMerged->mQuality == insertQual;
+    delete shortMerged;
+
     return basic
+        && mergedFully
         && lateMismatchOv.overlapped
         && lateMismatchOv.offset == 0
         && lateMismatchOv.overlap_len == 80
