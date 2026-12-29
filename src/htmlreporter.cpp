@@ -606,6 +606,35 @@ void HtmlReporter::printJS(ofstream& ofs){
     ofs << "        else" << endl;
     ofs << "            div.style.display = 'none';" << endl;
     ofs << "    }" << endl;
+    ofs << R"JS(
+    function sortOverRepRows(button, column) {
+        var header = button.parentNode;
+        var body = header.closest('table').tBodies[0];
+        var rows = Array.from(body.querySelectorAll('tr[data-count]'));
+        if (rows.length < 2)
+            return;
+        var current = header.getAttribute('aria-sort');
+        var ascending = current === 'descending' || (current === 'none' && column === 0);
+        rows.sort(function(left, right) {
+            var a = left.cells[0].textContent;
+            var b = right.cells[0].textContent;
+            var sequenceOrder = a < b ? -1 : a > b ? 1 : 0;
+            if (column === 0)
+                return ascending ? sequenceOrder : -sequenceOrder;
+
+            // Compare decimal count strings exactly, including counts above Number.MAX_SAFE_INTEGER.
+            var x = left.dataset.count;
+            var y = right.dataset.count;
+            var countOrder = x.length - y.length || (x < y ? -1 : x > y ? 1 : 0);
+            return (ascending ? countOrder : -countOrder) || sequenceOrder;
+        });
+        rows.forEach(function(row) { body.appendChild(row); });
+        header.parentNode.querySelectorAll('th[aria-sort]').forEach(function(cell) {
+            cell.setAttribute('aria-sort', 'none');
+        });
+        header.setAttribute('aria-sort', ascending ? 'ascending' : 'descending');
+    }
+)JS";
     ofs << "</script>" << endl;
 }
 
